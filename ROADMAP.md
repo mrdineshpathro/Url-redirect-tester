@@ -1,5 +1,11 @@
 # Roadmap — Url-redirect-tester
 
+> **Status (v2.0.0):** All phases below are implemented — Phases 1–4 in the
+> single-file script, Phase 5 packaging (pytest suite + CI, `--self-test`,
+> `--version`, config profiles, `pyproject.toml`/pipx, Dockerfile). The only
+> roadmap item intentionally skipped is *signed releases* (needs GPG
+> infrastructure). See the release notes for v2.0.0.
+
 Plan for growing `open_redirect_detector.py` from a focused checker (v1.0)
 into a more powerful, still-safe auditing tool.
 
