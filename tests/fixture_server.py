@@ -12,6 +12,7 @@ Endpoints:
   /noloc      302 without Location (informational)
   /crlf       302 with encoded CRLF appended to the reflected Location
   /auth       200 only when X-Test-Auth matches, else 401
+  /throttle   always 429 (adaptive-backoff / stop-on-throttle tests)
   /robots.txt /sitemap.xml   for --from-sitemap tests (includes an
               off-host URL that MUST be filtered out)
   /dashboard  200
@@ -103,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                 "</urlset>"
             ).encode()
             self._send(200, body=body, ctype="application/xml")
+        elif parsed.path == "/throttle":
+            self._send(429, body=b"slow down")  # Phase 6.4 backoff testing
         elif parsed.path == "/dashboard":
             self._send(200, body=b"dashboard")
         else:

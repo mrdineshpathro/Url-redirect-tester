@@ -96,6 +96,12 @@ python3 open_redirect_detector.py (--url URL | --file PATH) [options]
 | `--pollute` | Also probe duplicate-parameter pollution (`?p=/good&p=<marker>`) | off |
 | `--body-scan` | Informational meta-refresh/JS scan of first 64 KB only | off |
 | `--verify-round N` | Re-run each finding N times (determinism check) | 0 |
+| `--nested-depth N` | v2.1: nested marker wrappers + follow same-host redirect chains up to N hops (host-locked, never off-target) | 0 |
+| `--nested-params LIST` | Parameter names used for the nested wrapper | `redirect_uri` |
+| `--map-redirectors` | v2.1: report first-party redirector endpoints seen in `Location` headers of **our own** requests (no crawling) | off |
+| `--map-probe` | Second pass probing discovered redirectors with the markers (capped, confirmed unless `--yes`) | off |
+| `--max-redirectors N` | Cap on discovered redirector endpoints to probe | 5 |
+| `--learn-safe` | Remember benign first-party redirect destinations (cosmetic note-shortening only; never affects findings) | off |
 
 ### Pacing, limits, guardrails
 
@@ -107,6 +113,8 @@ python3 open_redirect_detector.py (--url URL | --file PATH) [options]
 | `--retries N` | Retry connection/timeout errors only (never findings) | 0 |
 | `--max-targets` / `--max-probes` / `--force` | Hard caps on run size | 100 / 1000 / off |
 | `--dry-run` | Print the exact request plan; send nothing | off |
+| `--adaptive-backoff` | v2.1: on 403/429/503 double the delay (capped 60 s) and announce it — *more* polite, never evasion | off |
+| `--stop-on-throttle` | Stop the run on the first throttling response (exit code 3) | off |
 | `--allow-hosts` + `--require-authorization` | Hard-fail targets whose host isn't authorized | off |
 | `--from-sitemap` + `--yes` | OPT-IN: import URLs from robots.txt/sitemap.xml of the **single given host** (capped, confirmed) | off |
 
@@ -147,6 +155,14 @@ python3 open_redirect_detector.py --url https://example.com/account \
 
 # Opt-in single-host sitemap import (capped, confirmation required)
 python3 open_redirect_detector.py --url https://example.com/ --from-sitemap
+
+# v2.1: second-order chains + discovered first-party redirectors
+python3 open_redirect_detector.py --url https://example.com/login \
+    --nested-depth 2 --map-redirectors --map-probe --yes
+
+# v2.1: polite throttling behavior + learned safe destinations
+python3 open_redirect_detector.py --file targets.txt \
+    --adaptive-backoff --learn-safe --state-file run.jsonl
 ```
 
 ## Interpreting results
@@ -156,10 +172,15 @@ python3 open_redirect_detector.py --url https://example.com/ --from-sitemap
 - `[CRLF indicator]` — encoded CR/LF in a `Location` value: a separate
   header-injection bug class, reported separately.
 - `[body indicator]` — informational only, requires `--body-scan`.
+- `POTENTIAL NESTED OPEN REDIRECT` — with `--nested-depth`, a bounded,
+  **same-host-only** hop chain whose final `Location` hits the marker host.
+- `[echo indicator]` — the marker value echoed inside the capped body (needs
+  `--body-scan`); informational, hints at client-side redirects.
 - 200/404/5xx, redirects elsewhere, look-alike hosts
   (`marker-host.evil.example`), and body-only markers are **not** findings.
 - **Exit codes:** `0` no potential findings · `1` potential finding(s) ·
-  `2` usage/IO error · `130` interrupted (partial results summarized).
+  `2` usage/IO error · `3` stopped on throttle · `130` interrupted (partial
+  results summarized).
 
 A "potential" finding is a strong indicator, **not a confirmed
 vulnerability** — verify manually (real browser flow, auth requirements,

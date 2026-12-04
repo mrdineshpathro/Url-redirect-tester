@@ -41,6 +41,10 @@ WHAT IS REPORTED
   (%0d%0a etc.) -- a separate bug class, reported separately.
 * BODY-BASED INDICATOR (informational, only with --body-scan): meta-refresh
   or window.location patterns in the first 64 KB of a non-redirect response.
+* REFLECTION ECHO (informational, only with --body-scan): the marker value
+  echoed inside the capped body (hints at client-side redirects).
+* POTENTIAL NESTED CHAIN (only with --nested-depth): a bounded, SAME-HOST
+  redirect chain whose final Location resolves to a marker host.
 
 INSTALLATION (Kali Linux)
 -------------------------
@@ -72,11 +76,16 @@ USAGE EXAMPLES (replace the placeholder with an authorized target)
     # Opt-in single-host sitemap import (capped, confirmation required):
     python3 open_redirect_detector.py --url https://example.com/ --from-sitemap --yes
 
+    # v2.1: second-order chains + discovered first-party redirectors:
+    python3 open_redirect_detector.py --url https://example.com/login \
+        --nested-depth 2 --map-redirectors --map-probe --yes
+
 EXIT CODES
 ----------
     0    run completed, no potential findings
     1    at least one potential open redirect was observed
     2    usage / configuration / I/O error
+    3    stopped early because the target throttled (--stop-on-throttle)
     130  interrupted (Ctrl-C); partial results are still summarized
 """
 
@@ -96,6 +105,7 @@ from urllib.parse import (
     parse_qsl,
     quote,
     quote_plus,
+    unquote,
     urljoin,
     urlparse,
     urlunsplit,
@@ -114,7 +124,7 @@ except ImportError:  # pragma: no cover - depends on the host system
     raise SystemExit(2) from None
 
 TOOL_NAME = "open_redirect_detector.py"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # --------------------------------------------------------------------------
 # Constants and curated data
@@ -168,6 +178,17 @@ WORDLISTS["all"] = list(dict.fromkeys(
 # requested by this tool.
 FORM_NAMES = ("absolute", "srel", "encoded", "backslash")
 DEFAULT_FORMS = ("absolute", "srel")
+
+# Phase 6.1: nested (second-order) redirect-chain probing.
+DEFAULT_NESTED_PARAMS = ["redirect_uri"]
+MAX_NESTED_DEPTH = 3
+
+# Phase 6.4: adaptive politeness backoff on throttling responses.
+THROTTLE_STATUSES = (403, 429, 503)
+BACKOFF_DELAY_CAP = 60.0
+
+# Phase 6.2: cap on discovered redirector endpoints probed in the second pass.
+DEFAULT_MAX_REDIRECTORS = 5
 
 # Delay/timeout presets (Phase 5.3).
 PROFILES = {
@@ -243,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python3 open_redirect_detector.py --file targets.txt --require-authorization --allow-hosts ok.txt --resume --state-file run.jsonl\n"
             "  python3 open_redirect_detector.py --url https://example.com/account --header 'Cookie: <your-own-session>'\n"
             "\nexit codes: 0 = no potential findings, 1 = potential finding(s), "
-            "2 = usage/IO error, 130 = interrupted"
+            "2 = usage/IO error, 3 = stopped on throttle, 130 = interrupted"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -312,6 +333,35 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--verify-round", type=int, default=None, metavar="N",
                    help="re-run each finding's probe N times to check "
                         "determinism (default: 0)")
+    g.add_argument("--nested-depth", type=int, default=None, metavar="N",
+                   help=f"Phase 6.1: inject nested marker wrappers AND follow "
+                        f"same-host redirect chains up to N hops (0-{MAX_NESTED_DEPTH}, "
+                        "default 0 = off). Hops NEVER leave the target host.")
+    g.add_argument("--nested-params", default=None, metavar="LIST",
+                   help="comma-separated parameter names for the nested "
+                        "wrapper (default: redirect_uri)")
+    g.add_argument("--map-redirectors", action="store_true",
+                   help="Phase 6.2: collect first-party redirector endpoints "
+                        "from Location headers observed in responses to OUR "
+                        "OWN requests, and report them (no crawling)")
+    g.add_argument("--map-probe", action="store_true",
+                   help="with --map-redirectors: second pass probing "
+                        "discovered redirector parameters with the markers "
+                        "(capped, confirmation required unless --yes)")
+    g.add_argument("--max-redirectors", type=int, default=None, metavar="N",
+                   help=f"cap on discovered redirector endpoints to probe "
+                        f"(default: {DEFAULT_MAX_REDIRECTORS})")
+    g.add_argument("--learn-safe", action="store_true",
+                   help="Phase 6.3: remember first-party redirect destinations "
+                        "(persisted in --state-file) and shorten repeat notes; "
+                        "never affects findings")
+    g.add_argument("--adaptive-backoff", action="store_true",
+                   help="Phase 6.4: on HTTP 403/429/503, double the delay "
+                        "(capped at 60s) and announce it -- MORE polite, "
+                        "never evasion")
+    g.add_argument("--stop-on-throttle", action="store_true",
+                   help="Phase 6.4: stop the run on the first throttling "
+                        "response (exit code 3) instead of backing off")
 
     g = p.add_argument_group("authorization guardrails")
     g.add_argument("--allow-hosts", default=None, metavar="PATH",
@@ -370,6 +420,8 @@ CONFIGURABLE = (
     "wordlist", "params_file", "extra_params", "marker_url", "forms",
     "timeout", "delay", "pollute", "params_case_insensitive", "body_scan",
     "retries", "max_targets", "max_probes", "verify_round",
+    "nested_depth", "nested_params", "map_redirectors", "map_probe",
+    "max_redirectors", "learn_safe", "adaptive_backoff", "stop_on_throttle",
 )
 
 
@@ -425,6 +477,11 @@ def resolve_settings(args, config: dict) -> dict:
             "params_case_insensitive": False, "body_scan": False,
             "retries": 0, "max_targets": DEFAULT_MAX_TARGETS,
             "max_probes": DEFAULT_MAX_PROBES, "verify_round": 0,
+            "nested_depth": 0, "nested_params": list(DEFAULT_NESTED_PARAMS),
+            "map_redirectors": False, "map_probe": False,
+            "max_redirectors": DEFAULT_MAX_REDIRECTORS,
+            "learn_safe": False, "adaptive_backoff": False,
+            "stop_on_throttle": False,
         }[name]
         eff[name] = pick(name, default)
 
@@ -458,6 +515,18 @@ def resolve_settings(args, config: dict) -> dict:
         die("--delay must be zero or a positive number.")
     if eff["max_targets"] <= 0 or eff["max_probes"] <= 0:
         die("--max-targets and --max-probes must be positive.")
+    # Phase 6 normalization/validation.
+    nested = eff["nested_params"]
+    if isinstance(nested, str):
+        nested = [x.strip() for x in nested.split(",") if x.strip()]
+    eff["nested_params"] = [x for x in nested if x] or list(DEFAULT_NESTED_PARAMS)
+    if not (0 <= eff["nested_depth"] <= MAX_NESTED_DEPTH):
+        die(f"--nested-depth must be between 0 and {MAX_NESTED_DEPTH}.")
+    if eff["max_redirectors"] <= 0:
+        die("--max-redirectors must be positive.")
+    for x in eff["nested_params"]:
+        if any(ch in x for ch in "=&?#/%\\ \t"):
+            die(f"{x!r} is not a valid nested parameter name.")
     return eff
 
 
@@ -708,6 +777,42 @@ def build_probe_url(parsed, param: str, value: str,
         (parsed.scheme, parsed.netloc, parsed.path, "&".join(parts), ""))
 
 
+def build_nested_value(parsed, nested_param: str, form_value: str) -> str:
+    """Phase 6.1: wrap a marker form in a first-party URL so the probe tests
+    SECOND-order redirects: ?next=<origin/path?redirect_uri=<marker-form>>.
+
+    Only characters that would break the outer query string (& + space) are
+    percent-encoded; : / ? = % stay literal, mirroring manual testing. The
+    wrapper points at the SAME authorized target host -- nothing else.
+    """
+    origin = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    wrapped = origin + "?" + nested_param + "=" + form_value
+    return quote(wrapped, safe=":/?=%")
+
+
+def observe_redirector(rmap: dict, resolved_url: str) -> None:
+    """Phase 6.2: record (path, param) pairs seen in SAME-HOST Location
+    queries -- redirector endpoints the server itself revealed in responses
+    to requests we already sent. No crawling involved."""
+    parsed = urlparse(resolved_url)
+    if not parsed.query:
+        return
+    origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+    for key, val in parse_qsl(parsed.query, keep_blank_values=True):
+        entry = rmap.setdefault((parsed.path or "/", key),
+                                {"count": 0, "url_like": False,
+                                 "samples": [], "origin": origin})
+        entry["count"] += 1
+        if val.startswith(("http://", "https://", "//", "/")):
+            entry["url_like"] = True
+            if len(entry["samples"]) < 3 and val not in entry["samples"]:
+                entry["samples"].append(val)
+
+
+class ThrottleStop(Exception):
+    """Raised internally when --stop-on-throttle halts the run."""
+
+
 # --------------------------------------------------------------------------
 # Networking (strictly sequential, single GET, never following redirects)
 # --------------------------------------------------------------------------
@@ -747,7 +852,7 @@ def redacted_headers(headers: dict):
 
 
 def probe_once(session, probe_url: str, timeout: float, body_scan: bool,
-               headers: dict) -> dict:
+               headers: dict, echo_needles=()) -> dict:
     """Send ONE GET; inspect status + headers (and optionally <=64 KB body).
 
     SAFETY CHECKS (all deliberate):
@@ -763,6 +868,7 @@ def probe_once(session, probe_url: str, timeout: float, body_scan: bool,
     out = {
         "status": None, "location": None, "error": None, "attempts": 1,
         "body_indicator": False, "body_excerpt": None, "body_offset": None,
+        "echo_indicator": False, "echo_offset": None, "echo_excerpt": None,
     }
     try:
         with session.get(
@@ -788,6 +894,19 @@ def probe_once(session, probe_url: str, timeout: float, body_scan: bool,
                     out["body_offset"] = m.start()
                     ctx = text[max(0, m.start() - 40): m.end() + 80]
                     out["body_excerpt"] = " ".join(ctx.split())[:160]
+                # Phase 6.5: reflection echo -- the marker value echoed in
+                # the (capped) body hints at client-side redirects. Still
+                # informational only; never a finding.
+                for needle in echo_needles:
+                    if not needle:
+                        continue
+                    idx = text.lower().find(needle.lower())
+                    if idx != -1:
+                        out["echo_indicator"] = True
+                        out["echo_offset"] = idx
+                        ctx = text[max(0, idx - 40): idx + len(needle) + 80]
+                        out["echo_excerpt"] = " ".join(ctx.split())[:160]
+                        break
     except requests.exceptions.SSLError as exc:
         out["error"] = ("TLS certificate error (verification is always ON "
                         "and cannot be disabled): " + _short(str(exc)))
@@ -803,7 +922,7 @@ def probe_once(session, probe_url: str, timeout: float, body_scan: bool,
 
 
 def probe_with_retries(session, probe_url, timeout, retries, delay, body_scan,
-                       headers) -> dict:
+                       headers, echo_needles=()) -> dict:
     """probe_once with retries for transient network errors ONLY.
 
     A response (finding or not) is never retried; only connection/timeout
@@ -811,7 +930,8 @@ def probe_with_retries(session, probe_url, timeout, retries, delay, body_scan,
     """
     attempt = 0
     while True:
-        res = probe_once(session, probe_url, timeout, body_scan, headers)
+        res = probe_once(session, probe_url, timeout, body_scan, headers,
+                         echo_needles)
         res["attempts"] = attempt + 1
         if res.get("_retryable") and attempt < retries:
             attempt += 1
@@ -862,6 +982,7 @@ def evaluate_result(res: dict, probe_url: str, markers: list) -> dict:
     res["location_resolved"] = None
     res["location_host"] = None
     res["crlf_indicator"] = False
+    res.setdefault("known_safe", False)
     notes = []
 
     if res["error"]:
@@ -905,6 +1026,9 @@ def evaluate_result(res: dict, probe_url: str, markers: list) -> dict:
     if res.get("body_indicator"):
         notes.append("body-based redirect pattern (INFORMATIONAL, only with "
                      "--body-scan)")
+    if res.get("echo_indicator"):
+        notes.append("marker value echoed in body (INFORMATIONAL reflection "
+                     "indicator, --body-scan only)")
     res["note"] = "; ".join(notes) + "."
     return res
 
@@ -913,6 +1037,11 @@ def describe_result(res: dict, palette) -> str:
     if res["error"]:
         return palette.err("ERROR: " + res["error"])
     if res["finding"]:
+        if res.get("chain"):
+            return palette.finding(
+                "POTENTIAL NESTED OPEN REDIRECT \u2014 "
+                f"{len(res['chain'])} same-host hop(s) \u2192 "
+                f"{res.get('chain_final')}")
         return palette.finding(
             f"POTENTIAL OPEN REDIRECT \u2014 {res['status']} \u2192 "
             f"{res['location_resolved']}")
@@ -921,6 +1050,8 @@ def describe_result(res: dict, palette) -> str:
         extra += " [CRLF indicator]"
     if res.get("body_indicator"):
         extra += " [body indicator]"
+    if res.get("echo_indicator"):
+        extra += " [echo indicator]"
     return res["note"] + extra
 
 
@@ -968,15 +1099,19 @@ def state_key(rec: dict) -> str:
     return json.dumps([
         rec.get("target"), rec.get("param"), rec.get("form"),
         rec.get("marker_host"), bool(rec.get("polluted")),
+        rec.get("nested_param") or "",
     ])
 
 
-def load_state(path: str) -> dict:
-    state = {}
+def load_state(path: str):
+    """Return (probe_state, safe_pairs). Records written by --learn-safe
+    ({"__safe__": true, ...} lines) are collected into safe_pairs; probe
+    records are keyed by state_key() for --resume."""
+    state, safe_pairs = {}, set()
     if not path:
-        return state
+        return state, safe_pairs
     if not os.path.exists(path):
-        return state
+        return state, safe_pairs
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -987,10 +1122,15 @@ def load_state(path: str) -> dict:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue  # tolerate a torn last line from Ctrl-C
+                if rec.get("__safe__"):
+                    pair = (rec.get("target_host"), rec.get("dest_host"))
+                    if all(pair):
+                        safe_pairs.add(pair)
+                    continue
                 state[state_key(rec)] = rec
     except OSError as exc:
         die(f"cannot read --state-file {path!r}: {exc}")
-    return state
+    return state, safe_pairs
 
 
 def append_state(fh, rec: dict) -> None:
@@ -1086,6 +1226,12 @@ def group_findings(target_records):
                 "forms": [], "example": probe,
             })
             label = probe["form"] + ("+polluted" if probe.get("polluted") else "")
+            if probe.get("nested"):
+                label += "+nested"
+            if probe.get("chain"):
+                label += "+chain"
+            if probe.get("discovered"):
+                label += "+discovered"
             if probe.get("marker_host"):
                 label += f" [marker {probe['marker_host']}]"
             entry["forms"].append(label)
@@ -1112,6 +1258,12 @@ def print_findings_detail(target_records, palette) -> int:
         print(f"    Location : {ex['location']}")
         if ex["location_resolved"] != ex["location"]:
             print(f"    Resolved : {ex['location_resolved']}")
+        if ex.get("chain"):
+            for hop in ex["chain"]:
+                print(f"    Hop      : [{hop['status']}] {hop['url']}")
+                if hop.get("location"):
+                    print(f"               Location: {hop['location']}")
+            print(f"    Chain end: {ex['chain_final']}")
         if verify:
             stable = "stable" if verify["stable"] else "FLAKY"
             print(f"    Re-check : {verify['rounds']} round(s) -> "
@@ -1126,13 +1278,15 @@ def print_findings_detail(target_records, palette) -> int:
 
 
 def print_indicator_sections(target_records, palette) -> tuple:
-    crlf, body = [], []
+    crlf, body, echo = [], [], []
     for target in target_records:
         for probe in target["probes"]:
             if probe["crlf_indicator"]:
                 crlf.append((target["url"], probe))
             if probe["body_indicator"]:
                 body.append((target["url"], probe))
+            if probe.get("echo_indicator"):
+                echo.append((target["url"], probe))
     if crlf:
         print()
         print("------------------------------------------------------------")
@@ -1151,12 +1305,22 @@ def print_indicator_sections(target_records, palette) -> tuple:
             print(f" * {url}  (param={probe['param']}, byte offset "
                   f"{probe['body_offset']})")
             print(f"   excerpt: {probe['body_excerpt']}")
-    return len(crlf), len(body)
+    if echo:
+        print()
+        print("------------------------------------------------------------")
+        print(" REFLECTION ECHO INDICATORS (informational; --body-scan only)")
+        print("------------------------------------------------------------")
+        for url, probe in echo:
+            print(f" * {url}  (param={probe['param']}, byte offset "
+                  f"{probe['echo_offset']})")
+            print(f"   excerpt: {probe['echo_excerpt']}")
+    return len(crlf), len(body), len(echo)
 
 
 def print_summary(target_count, params, forms, markers, probes_sent,
-                  findings, crlf_count, body_count, errors, baseline_3xx,
-                  skipped_invalid, resumed_count, interrupted, palette):
+                  findings, crlf_count, body_count, echo_count,
+                  redirector_count, errors, baseline_3xx, skipped_invalid,
+                  resumed_count, interrupted, throttled, palette):
     print()
     print("============================================================")
     print(" SUMMARY")
@@ -1172,11 +1336,17 @@ def print_summary(target_count, params, forms, markers, probes_sent,
     print(f" Potential findings      : {findings}")
     print(f" CRLF indicators         : {crlf_count}")
     print(f" Body indicators (info)  : {body_count}")
+    print(f" Echo indicators (info)  : {echo_count}")
+    if redirector_count:
+        print(f" Redirectors observed    : {redirector_count}")
     print(f" Baseline already 3xx    : {baseline_3xx}")
     print(f" Request errors          : {errors}")
     print(f" Invalid URLs skipped    : {skipped_invalid}")
     if interrupted:
         print(" NOTE: run was interrupted (Ctrl-C); results are partial.")
+    if throttled:
+        print(" NOTE: run stopped early due to throttling "
+              "(--stop-on-throttle); results are partial.")
     print()
     print(palette.dim(
         " Findings are POTENTIAL indicators only. Marker URLs were never\n"
@@ -1212,13 +1382,14 @@ def write_csv_report(path, target_records):
             w.writerow(["target", "param", "form", "polluted", "marker_host",
                         "status", "location", "location_resolved",
                         "location_host", "finding", "crlf_indicator",
-                        "body_indicator", "error"])
+                        "body_indicator", "nested", "echo_indicator",
+                        "chain_hops", "error"])
             for target in target_records:
                 if target.get("baseline"):
                     b = target["baseline"]
                     w.writerow([target["url"], "__baseline__", "", "", "",
-                                b["status"], b.get("location"), "", "",
-                                "", "", "", b["error"] or ""])
+                                b["status"], b.get("location"), "", "", "",
+                                "", "", "", "", "", "", b["error"] or ""])
                 for p in target["probes"]:
                     w.writerow([
                         target["url"], p["param"], p["form"],
@@ -1226,7 +1397,9 @@ def write_csv_report(path, target_records):
                         p["status"], p.get("location"),
                         p.get("location_resolved"), p.get("location_host"),
                         bool(p["finding"]), bool(p["crlf_indicator"]),
-                        bool(p["body_indicator"]), p.get("error") or "",
+                        bool(p["body_indicator"]), bool(p.get("nested")),
+                        bool(p.get("echo_indicator")),
+                        len(p.get("chain") or []), p.get("error") or "",
                     ])
     except OSError as exc:
         die(f"cannot write CSV report {path!r}: {exc}")
@@ -1397,7 +1570,7 @@ def run_self_test() -> int:
                "status": 302, "finding": True}
         assert state_key(rec) == json.dumps(
             ["http://a/", "next", "absolute", "redirect-check.invalid",
-             False])
+             False, ""])
 
     check("normalize_host", t_normalize)
     check("finding: exact match", t_finding_exact)
@@ -1413,6 +1586,24 @@ def run_self_test() -> int:
     check("wordlists sane", t_wordlists)
     check("header redaction", t_redaction)
     check("state key", t_state_roundtrip)
+
+    def t_nested_value():
+        parsed = urlparse("https://a.com/login?x=1")
+        v = build_nested_value(parsed, "redirect_uri", "https://m.invalid/p")
+        assert v == ("https://a.com/login?redirect_uri="
+                     "https://m.invalid/p"), v
+        v2 = build_nested_value(parsed, "go", "//m.invalid/p?a=1&b=2")
+        assert "%26" in v2 and "://" in v2  # & encoded, scheme intact
+
+    def t_echo_note():
+        r = {"status": 200, "location": None, "error": None,
+             "echo_indicator": True}
+        evaluate_result(r, "http://x/login?next=1",
+                        [{"host": "redirect-check.invalid"}])
+        assert "echoed in body" in r["note"]
+
+    check("nested value builder", t_nested_value)
+    check("echo indicator note", t_echo_note)
 
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, msg in checks:
@@ -1478,8 +1669,10 @@ def main(argv=None) -> int:
     # -- caps (Phase 2.5) ----------------------------------------------------
     n_targets = len(targets_list)
     polluted_factor = 2 if eff["pollute"] else 1
+    nested_factor = ((1 + len(eff["nested_params"]))
+                     if eff["nested_depth"] > 0 else 1)
     n_main = n_targets * len(params) * len(eff["forms"]) * len(markers) \
-        * polluted_factor
+        * polluted_factor * nested_factor
     n_baseline = n_targets if eff["baseline"] else 0
     total_probes = n_main + n_baseline
     if n_targets > eff["max_targets"] and not args.force:
@@ -1503,6 +1696,11 @@ def main(argv=None) -> int:
           "response bodies NOT downloaded"
           + (" (EXCEPT capped --body-scan, informational)"
              if eff["body_scan"] else ""))
+    if eff["nested_depth"] > 0:
+        print(f" Chain analysis : nested wrappers "
+              f"({', '.join(eff['nested_params'])}) + up to "
+              f"{eff['nested_depth']} SAME-HOST hop(s) per 3xx "
+              "(host-locked, never off-target)")
 
     # -- dry run (Phase 2.7) --------------------------------------------------
     if args.dry_run:
@@ -1514,16 +1712,30 @@ def main(argv=None) -> int:
             for pname in params:
                 for form in eff["forms"]:
                     for marker in markers:
-                        for polluted in ([False, True] if eff["pollute"]
-                                         else [False]):
+                        combos = [(False, None, None)]
+                        if eff["pollute"]:
+                            combos.append((True, None, None))
+                        if eff["nested_depth"] > 0:
+                            for np_name in eff["nested_params"]:
+                                combos.append(
+                                    (False, np_name,
+                                     build_nested_value(
+                                         parsed, np_name,
+                                         marker["values"][form])))
+                        for polluted, np_name, value in combos:
                             probe_url = build_probe_url(
-                                parsed, pname, marker["values"][form],
+                                parsed, pname,
+                                value if value is not None
+                                else marker["values"][form],
                                 case_insensitive=eff["params_case_insensitive"],
                                 polluted=polluted)
                             tag = f"{pname}/{form}"
                             if polluted:
                                 tag += "+polluted"
-                            print(f"# {tag} marker={marker['host']} {probe_url}")
+                            if np_name:
+                                tag += f"+nested({np_name})"
+                            print(f"# {tag} marker={marker['host']} "
+                                  f"{probe_url}")
         print(f"# total: {total_probes} request(s); pacing: delay "
               f"{eff['delay']:g}s between requests")
         return 0
@@ -1536,8 +1748,11 @@ def main(argv=None) -> int:
 
     state_fh = None
     state = {}
+    safe_pairs = set()
     if args.state_file:
-        state = load_state(args.state_file) if args.resume else {}
+        loaded_state, safe_pairs = load_state(args.state_file)
+        if args.resume:
+            state = loaded_state
         try:
             # Held open for the whole run so every completed probe is
             # checkpointed immediately (crash/resume safety).
@@ -1562,6 +1777,7 @@ def main(argv=None) -> int:
     log(f"RUN tool={TOOL_NAME}/{VERSION} targets={n_targets} params="
         f"{len(params)} markers={len(markers)} forms={','.join(eff['forms'])} "
         f"pollute={eff['pollute']} body_scan={eff['body_scan']} "
+        f"nested={eff['nested_depth']} "
         f"headers={len(headers)} (values never logged)")
 
     # -- auth check (Phase 4.3) ------------------------------------------------
@@ -1593,19 +1809,154 @@ def main(argv=None) -> int:
     errors = 0
     resumed_count = 0
     interrupted = False
+    throttled = False
     started = time.monotonic()
 
-    def do_probe(url, parsed, pname, form, marker, polluted):
-        """Probe one (target, param, form, marker[, polluted]) combination."""
+    # Phase 6 runtime state.
+    marker_host_set = {m["host"] for m in markers}
+    delay_holder = [eff["delay"]]   # mutable so backoff can raise it
+    redirector_map = {}             # Phase 6.2 observed redirector endpoints
+
+    def pace():
+        """Sleep with the CURRENT (possibly backed-off) delay."""
+        if probes_sent:
+            time.sleep(delay_holder[0])
+
+    def check_throttle(res):
+        """Phase 6.4: react to throttling by being MORE polite (or stopping).
+        This is the opposite of WAF evasion, which is a non-goal."""
+        if res.get("status") in THROTTLE_STATUSES:
+            if eff["stop_on_throttle"]:
+                print(palette.err(
+                    f"HTTP {res['status']} from target -- stopping the run "
+                    "(--stop-on-throttle). Partial results are summarized."))
+                raise ThrottleStop()
+            if eff["adaptive_backoff"]:
+                delay_holder[0] = min(max(delay_holder[0] * 2, 1.0),
+                                      BACKOFF_DELAY_CAP)
+                print(palette.err(
+                    f"HTTP {res['status']} (throttling?) -- backing off: "
+                    f"delay is now {delay_holder[0]:g}s between requests"))
+                log(f"BACKOFF\tdelay={delay_holder[0]:g}s\t"
+                    f"status={res['status']}")
+
+    def follow_chain(start_url, start_res):
+        """Phase 6.1: walk SAME-HOST redirect hops (bounded by --nested-depth).
+
+        SAFETY: every hop must stay on the target's own host (normalized
+        hostname equality); hops use the same allow_redirects=False /
+        verify=True / timeout / delay / stream discipline as main probes;
+        chasing stops the moment a Location leaves the host. The marker
+        itself is never requested -- only the target's own URLs.
+        """
         nonlocal probes_sent, errors
+        chain = []
+        cur_url, cur_res = start_url, start_res
+        target_host = normalize_host(urlparse(cur_url).hostname or "")
+        hops = 0
+        while hops < eff["nested_depth"] and not cur_res.get("error"):
+            st = cur_res["status"]
+            if st is None or not (REDIRECT_STATUS_MIN <= st
+                                  <= REDIRECT_STATUS_MAX):
+                break
+            loc = cur_res.get("location")
+            if not loc:
+                break
+            resolved = urljoin(cur_url, loc)
+            host = normalize_host(urlparse(resolved).hostname or "")
+            if host != target_host:
+                break  # SAFETY: never leave the authorized host
+            pace()
+            probes_sent += 1
+            t0 = time.monotonic()
+            hop_res = probe_with_retries(session, resolved, eff["timeout"],
+                                         eff["retries"], delay_holder[0],
+                                         False, headers)
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            log(f"CHAIN\t{resolved}\t{hop_res['status'] or 'ERR'}\t{dur_ms}ms")
+            if hop_res["error"]:
+                errors += 1
+            chain.append({"url": resolved, "status": hop_res["status"],
+                          "location": hop_res["location"]})
+            if hop_res.get("location"):
+                hop_resolved = urljoin(resolved, hop_res["location"])
+                hop_host = normalize_host(urlparse(hop_resolved).hostname or "")
+                if hop_host in marker_host_set:
+                    check_throttle(hop_res)
+                    return chain, hop_resolved
+            cur_url, cur_res = resolved, hop_res
+            hops += 1
+            check_throttle(hop_res)
+        return chain, None
+
+    def note_learn_safe(res, target_host):
+        """Phase 6.3: remember benign first-party redirect destinations so
+        repeat runs can shorten noise. Purely cosmetic: findings are never
+        affected, and marker-host matches are never downgraded."""
+        if res.get("finding") or res.get("error"):
+            return
+        dest = res.get("location_host")
+        if not dest:
+            return
+        pair = (target_host, dest)
+        if pair in safe_pairs:
+            res["known_safe"] = True
+            res["note"] = (f"HTTP {res['status']} redirects to {dest} -- "
+                           "known-safe destination learned earlier "
+                           "(still not a marker host).")
+        else:
+            safe_pairs.add(pair)
+            if state_fh:
+                append_state(state_fh, {
+                    "__safe__": True, "target_host": target_host,
+                    "dest_host": dest,
+                    "ts": datetime.now(timezone.utc).isoformat()})
+
+    def post_process(res, target_host_norm):
+        """Redirector observation, known-safe learning, nested chain walking."""
+        if res.get("error") or res.get("resumed"):
+            return
+        loc_resolved = res.get("location_resolved")
+        if not loc_resolved:
+            return
+        if normalize_host(res.get("location_host") or "") != target_host_norm:
+            return
+        if args.map_redirectors:
+            observe_redirector(redirector_map, loc_resolved)
+        if eff["learn_safe"]:
+            note_learn_safe(res, target_host_norm)
+        if eff["nested_depth"] > 0 and not res["finding"]:
+            chain, chain_final = follow_chain(res["probe_url"], res)
+            if chain_final:
+                hh = normalize_host(urlparse(chain_final).hostname or "")
+                res["finding"] = True
+                res["matched_marker"] = hh if hh in marker_host_set else None
+                res["chain"] = chain
+                res["chain_final"] = chain_final
+                res["note"] = (f"POTENTIAL NESTED open redirect via "
+                               f"{len(chain)} same-host hop(s) -> "
+                               f"{chain_final} (verify manually).")
+
+    def do_probe(url, parsed, pname, form, marker, polluted, value=None,
+                 nested_param=None):
+        """Probe one (target, param, form, marker[, polluted/nested]) combo.
+
+        `value` overrides the marker form value (nested wrappers);
+        `nested_param` names the wrapper parameter (state-key relevant).
+        """
+        nonlocal probes_sent, errors
+        eff_value = value if value is not None else marker["values"][form]
         probe_url = build_probe_url(
-            parsed, pname, marker["values"][form],
+            parsed, pname, eff_value,
             case_insensitive=eff["params_case_insensitive"], polluted=polluted)
-        key = json.dumps([url, pname, form, marker["host"], bool(polluted)])
+        key = json.dumps([url, pname, form, marker["host"], bool(polluted),
+                          nested_param or ""])
         if args.resume and key in state:
             rec = state[key]
             rec["resumed"] = True
             rec.setdefault("polluted", bool(polluted))
+            rec.setdefault("nested", bool(nested_param))
+            rec.setdefault("nested_param", nested_param)
             rec.setdefault("marker_host", marker["host"])
             rec.setdefault("target", url)
             rec.setdefault("param", pname)
@@ -1614,23 +1965,28 @@ def main(argv=None) -> int:
             evaluate_result(rec, probe_url, markers)
             nonlocal_probe[0] += 1
             return rec
-        if probes_sent:
-            time.sleep(eff["delay"])
+        pace()
         probes_sent += 1
         t0 = time.monotonic()
+        # Phase 6.5: echo needles (raw + decoded marker form) are only
+        # searched when --body-scan was explicitly passed.
+        needles = (eff_value, unquote(eff_value)) if eff["body_scan"] else ()
         res = probe_with_retries(session, probe_url, eff["timeout"],
-                                 eff["retries"], eff["delay"],
-                                 eff["body_scan"], headers)
+                                 eff["retries"], delay_holder[0],
+                                 eff["body_scan"], headers, needles)
         dur_ms = int((time.monotonic() - t0) * 1000)
         log(f"GET\t{probe_url}\t{res['status'] or 'ERR'}\t{dur_ms}ms")
         if res["error"]:
             errors += 1
         res.update({"target": url, "param": pname, "form": form,
                     "marker_host": marker["host"], "polluted": bool(polluted),
+                    "nested": bool(nested_param),
+                    "nested_param": nested_param,
                     "probe_url": probe_url})
         evaluate_result(res, probe_url, markers)
         if state_fh:
             append_state(state_fh, res)
+        check_throttle(res)
         return res
 
     nonlocal_probe = [0]  # small hack so do_probe can bump resumed count
@@ -1647,14 +2003,13 @@ def main(argv=None) -> int:
             if eff["baseline"]:
                 # Key must match state_key(): marker_host is None for baselines.
                 b_key = json.dumps([display_url, "__baseline__", "", None,
-                                    False])
+                                    False, ""])
                 if args.resume and b_key in state:
                     current["baseline"] = dict(state[b_key])
                     current["baseline"]["resumed"] = True
                     nonlocal_probe[0] += 1
                 else:
-                    if probes_sent:
-                        time.sleep(eff["delay"])
+                    pace()
                     probes_sent += 1
                     t0 = time.monotonic()
                     b_res = probe_with_retries(session, display_url,
@@ -1679,31 +2034,64 @@ def main(argv=None) -> int:
                             f"  baseline: HTTP {b_res['status']} before any "
                             "parameter (page already redirects; parameter "
                             "influence may be inconclusive)"))
+                    if args.map_redirectors and b_res.get("location"):
+                        b_resolved = urljoin(display_url, b_res["location"])
+                        if (normalize_host(urlparse(b_resolved).hostname or "")
+                                == normalize_host(parsed.hostname or "")):
+                            observe_redirector(redirector_map, b_resolved)
+                    check_throttle(b_res)
 
+            target_host_norm = normalize_host(parsed.hostname or "")
             for pname in params:
                 for form in eff["forms"]:
                     for marker in markers:
-                        for polluted in ([False, True] if eff["pollute"]
-                                         else [False]):
+                        combos = [(False, None, None)]
+                        if eff["pollute"]:
+                            combos.append((True, None, None))
+                        if eff["nested_depth"] > 0:
+                            for np_name in eff["nested_params"]:
+                                combos.append(
+                                    (False, np_name,
+                                     build_nested_value(parsed, np_name,
+                                                        marker["values"][form])))
+                        for polluted, np_name, value in combos:
                             res = do_probe(display_url, parsed, pname, form,
-                                           marker, polluted)
+                                           marker, polluted, value=value,
+                                           nested_param=np_name)
                             current["probes"].append(res)
+                            post_process(res, target_host_norm)
                             flag = ("!!!" if res["finding"] else
                                     ("ERR" if res["error"] else "   "))
                             tag = f"{pname} ({form}"
-                            tag += ",polluted)" if res.get("polluted") else ")"
+                            if res.get("polluted"):
+                                tag += ",polluted"
+                            if res.get("nested"):
+                                tag += f",nested:{res.get('nested_param')}"
                             if res.get("resumed"):
                                 tag += ",resumed"
+                            tag += ")"
                             elapsed = time.monotonic() - started
                             done = probes_sent
-                            eta = ""
-                            if total_probes > 20 and done:
-                                remaining = total_probes - done
-                                eta = (f" ~{int(remaining * elapsed / done)}s"
-                                       " left")
-                            print(f"  [{probes_sent}/{total_probes}]{eta} "
+                            # Chain hops can push probes_sent past the plan
+                            # estimate (nested wrappers add hops); show the
+                            # real count once the plan is exceeded.
+                            if probes_sent > total_probes:
+                                prog = f"[{probes_sent}]"
+                                eta = ""
+                            else:
+                                prog = f"[{probes_sent}/{total_probes}]"
+                                eta = ""
+                                if total_probes > 20:
+                                    remaining = total_probes - done
+                                    eta = (f" ~{int(remaining * elapsed / done)}s"
+                                           " left")
+                            print(f"  {prog}{eta} "
                                   f"{palette.finding(flag) if res['finding'] else (palette.err(flag) if res['error'] else flag)} "
                                   f"{tag}: {describe_result(res, palette)}")
+    except ThrottleStop:
+        throttled = True
+        if current is not None:
+            current["partial"] = True
     except KeyboardInterrupt:
         interrupted = True
         if current is not None:
@@ -1718,6 +2106,60 @@ def main(argv=None) -> int:
 
     resumed_count = nonlocal_probe[0]
 
+    # -- Phase 6.2: discovered first-party redirector endpoints -----------------
+    redirector_entries = []
+    if args.map_redirectors and redirector_map:
+        entries = sorted(redirector_map.items(),
+                         key=lambda kv: (-kv[1]["count"], kv[0]))
+        print()
+        print("------------------------------------------------------------")
+        print(" OBSERVED FIRST-PARTY REDIRECTOR ENDPOINTS")
+        print(" (from Location headers in responses to OUR OWN requests)")
+        print("------------------------------------------------------------")
+        for (rpath, rparam), info in entries:
+            kind = "URL-like values" if info["url_like"] else "values"
+            print(f" * {rpath}?{rparam}  (seen {info['count']}x, {kind})")
+            for sample in info["samples"]:
+                print(f"     e.g. {sample}")
+        redirector_entries = [(rp, rk, ri) for (rp, rk), ri in entries
+                              if ri["url_like"]]
+
+    discovered_targets = 0
+    if args.map_redirectors and args.map_probe and redirector_entries:
+        to_probe = redirector_entries[:eff["max_redirectors"]]
+        print()
+        print(f"--map-probe: probing {len(to_probe)} discovered redirector "
+              "endpoint(s) with the marker forms (same host, same pacing).")
+        proceed = args.yes
+        if not proceed:
+            try:
+                answer = input("Proceed? [y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            proceed = answer in ("y", "yes")
+        if proceed:
+            for rpath, rparam, info in to_probe:
+                if throttled:
+                    break
+                endpoint = info["origin"] + rpath
+                ep_parsed = urlparse(endpoint)
+                discovered_targets += 1
+                disc = {"url": f"{endpoint} (discovered redirector: "
+                               f"{rparam})",
+                        "probes": [], "partial": False, "baseline": None}
+                target_records.append(disc)
+                try:
+                    for marker in markers:
+                        for form in eff["forms"]:
+                            res = do_probe(endpoint, ep_parsed, rparam, form,
+                                           marker, False)
+                            res["discovered"] = True
+                            disc["probes"].append(res)
+                            print(f"  [discovered] {rparam}/{form}: "
+                                  f"{describe_result(res, palette)}")
+                except ThrottleStop:
+                    throttled = True
+
     # -- verification rounds (Phase 3.4) -----------------------------------------
     if eff["verify_round"] > 0:
         finding_probes = [
@@ -1727,7 +2169,7 @@ def main(argv=None) -> int:
         for _target, probe in finding_probes:
             statuses = []
             for _ in range(eff["verify_round"]):
-                time.sleep(eff["delay"])
+                time.sleep(delay_holder[0])
                 res = probe_once(session, probe["probe_url"], eff["timeout"],
                                  False, headers)
                 statuses.append(res["status"] if not res["error"] else "ERR")
@@ -1740,7 +2182,8 @@ def main(argv=None) -> int:
 
     # -- reporting ---------------------------------------------------------------
     findings = print_findings_detail(target_records, palette)
-    crlf_count, body_count = print_indicator_sections(target_records, palette)
+    crlf_count, body_count, echo_count = print_indicator_sections(
+        target_records, palette)
     baseline_3xx = sum(
         1 for t in target_records
         if t.get("baseline") and t["baseline"].get("status") is not None
@@ -1752,8 +2195,9 @@ def main(argv=None) -> int:
         print(" Parameter hit ranking: "
               + ", ".join(f"{p}={c}" for p, c in ranking[:8]))
     print_summary(len(target_records), params, eff["forms"], markers,
-                  probes_sent, findings, crlf_count, body_count, errors,
-                  baseline_3xx, skipped_invalid, resumed_count, interrupted,
+                  probes_sent, findings, crlf_count, body_count, echo_count,
+                  len(redirector_entries), errors, baseline_3xx,
+                  skipped_invalid, resumed_count, interrupted, throttled,
                   palette)
 
     meta = {
@@ -1780,6 +2224,13 @@ def main(argv=None) -> int:
                 "baseline": eff["baseline"],
                 "retries": eff["retries"],
                 "verify_round": eff["verify_round"],
+                "nested_depth": eff["nested_depth"],
+                "nested_params": eff["nested_params"],
+                "map_redirectors": eff["map_redirectors"],
+                "map_probe": eff["map_probe"],
+                "learn_safe": eff["learn_safe"],
+                "adaptive_backoff": eff["adaptive_backoff"],
+                "stop_on_throttle": eff["stop_on_throttle"],
                 "custom_headers": redacted_headers(headers),  # names only
             },
             "targets": target_records,
@@ -1790,6 +2241,13 @@ def main(argv=None) -> int:
                 "potential_findings": findings,
                 "crlf_indicators": crlf_count,
                 "body_indicators": body_count,
+                "echo_indicators": echo_count,
+                "nested_chains": sum(1 for t in target_records
+                                     for pr in t["probes"]
+                                     if pr.get("chain")),
+                "redirectors_observed": len(redirector_entries),
+                "discovered_redirectors": discovered_targets,
+                "throttled": throttled,
                 "baseline_redirects": baseline_3xx,
                 "request_errors": errors,
                 "invalid_urls_skipped": skipped_invalid,
@@ -1812,6 +2270,8 @@ def main(argv=None) -> int:
                         crlf_count, body_count, errors, probes_sent)
         print(f"Markdown report written to: {args.md_report}")
 
+    if throttled:
+        return 3
     if interrupted:
         return 130
     return 1 if findings else 0

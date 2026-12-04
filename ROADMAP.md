@@ -1,10 +1,11 @@
 # Roadmap — Url-redirect-tester
 
-> **Status (v2.0.0):** All phases below are implemented — Phases 1–4 in the
+> **Status (v2.1.0):** Phases 1–6 are implemented — Phases 1–4 in the
 > single-file script, Phase 5 packaging (pytest suite + CI, `--self-test`,
-> `--version`, config profiles, `pyproject.toml`/pipx, Dockerfile). The only
-> roadmap item intentionally skipped is *signed releases* (needs GPG
-> infrastructure). See the release notes for v2.0.0.
+> `--version`, config profiles, `pyproject.toml`/pipx, Dockerfile), and
+> Phase 6 (nested chains, redirector mapping, learn-safe, adaptive backoff,
+> reflection echo). Phases 7–10 below remain proposals. *Signed releases*
+> are covered by Phase 10.5 (Sigstore, no GPG key custody).
 
 Plan for growing `open_redirect_detector.py` from a focused checker (v1.0)
 into a more powerful, still-safe auditing tool.
@@ -110,10 +111,10 @@ identical default behavior.
 
 ---
 
-# Future roadmap (proposed for v2.1+) — NOT yet implemented
+# Future roadmap — Phase 6 SHIPPED in v2.1.0; Phases 7–10 still proposed
 
-Everything shipped in v2.0.0 above. The ideas below are the next level of
-power. They follow the same rule: **scope-expanding features are opt-in,
+Phases 1–6 are shipped (v2.0.0 / v2.1.0). The ideas below (Phases 7–10) are
+the next level of power. They follow the same rule: **scope-expanding features are opt-in,
 capped, and confirmed; safe defaults never change; findings stay
 "POTENTIAL".**
 

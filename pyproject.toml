@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "url-redirect-tester"
-version = "2.0.0"
+version = "2.1.0"
 description = "Low-impact open redirect checker for authorized targets only"
 readme = "README.md"
 requires-python = ">=3.8"
