@@ -107,3 +107,79 @@ into a more powerful, still-safe auditing tool.
 
 Each phase stays backward compatible: v1.0 commands keep working with
 identical default behavior.
+
+---
+
+# Future roadmap (proposed for v2.1+) — NOT yet implemented
+
+Everything shipped in v2.0.0 above. The ideas below are the next level of
+power. They follow the same rule: **scope-expanding features are opt-in,
+capped, and confirmed; safe defaults never change; findings stay
+"POTENTIAL".**
+
+## Phase 6 — Smarter detection → v2.1
+
+| # | Feature | How | Why |
+|---|---------|-----|-----|
+| 6.1 | **Nested redirect-chain probing** | `--nested-depth N` (default 0): embed the marker *inside* a first-party redirect URL passed as a parameter value (e.g. `?next=/oauth/authorize?redirect_uri=<marker>`) to surface second-order open redirects | Modern login/OAuth flows chain redirects; single-level probing misses them. Detection rule unchanged (Location must still resolve to the marker host); depth is finite and capped |
+| 6.2 | **First-party redirector mapping** | `--map-redirectors`: collect same-host redirect endpoints **only from `Location` headers observed in responses to requests we already sent** (e.g. `/logout?to=...`, `/go?url=...`), list them, and optionally (confirmed, capped) include their params in a second pass | Turns observed evidence into targeted coverage — with zero crawling: sources are your explicit URLs plus the servers' own responses to those URLs |
+| 6.3 | **Known-safe destination learning** | `--learn-safe`: record first-party destinations seen during baseline/probe runs into the state file; downgrade noisy "redirects elsewhere" notes for those | Cuts false-alarm fatigue across repeated runs; marker-host matches are never downgraded |
+| 6.4 | **Adaptive politeness backoff** | `--adaptive-backoff`: on HTTP 429/403/503, exponentially increase the delay (capped, e.g. 60 s) and announce it; `--stop-on-throttle` to halt instead | *More* polite under pressure — the opposite of WAF evasion, which remains a non-goal |
+| 6.5 | **Reflection echo indicator** | Extend `--body-scan`: detect the marker value echoed in the (still capped at 64 KB) body → "reflection indicator" | Client-side redirects (`location = param`) are invisible to header analysis; stays informational, capped, clearly labeled |
+
+## Phase 7 — Scope import from your own tooling → v2.2
+
+| # | Feature | How | Notes |
+|---|---------|-----|-------|
+| 7.1 | **OpenAPI import** | `--from-openapi URL`: build the target list from an OpenAPI/Swagger spec **you point at** (JSON via stdlib; YAML only if `pyyaml` happens to be installed) | Same rails as `--from-sitemap`: single host, caps, allowlist-aware, dry-run preview, confirmation |
+| 7.2 | **Burp sitemap import** | `--from-burp FILE`: import your Burp Suite site-map XML export | Uses the authorized scope *you* already defined in your tool of choice |
+| 7.3 | **HAR import** | `--from-har FILE`: import URLs from a HAR capture of your own session; optional explicit `--har-use-cookies` maps captured cookies into `--header` (redaction guarantees unchanged) | Practical for login-protected flows; nothing is sent anywhere, cookie values never leave the process except as request headers you opted into |
+
+## Phase 8 — CI / pipeline integration → v2.3
+
+| # | Feature | How |
+|---|---------|-----|
+| 8.1 | **Strict CI mode** | `--ci`: no prompts, NDJSON progress on stdout, `--fail-on findings\|any\|never` exit policy |
+| 8.2 | **SARIF + JUnit output** | `--sarif PATH`, `--junit PATH` for GitHub code scanning and CI dashboards |
+| 8.3 | **Baseline diffing** | `--compare old-report.json`: NEW/RESOLVED finding diffs → regression tracking for your own app across commits |
+| 8.4 | **Scheduled-scan playbook** | Documented cron/GitHub Actions recipe combining `--allow-hosts`, `--state-file`, `--ci`, `--compare` |
+
+## Phase 9 — Sharing & presentation → v2.4
+
+| # | Feature | How |
+|---|---------|-----|
+| 9.1 | **Self-contained HTML report** | `--html PATH`: single file, inline CSS, no external assets, redaction guaranteed |
+| 9.2 | **Target anonymization** | `--redact-targets`: hash target hosts in shared reports (opt-in) |
+| 9.3 | **Shell completion** | `--print-completion bash\|zsh` snippet generator |
+
+## Phase 10 — Engineering hardening → v3.0
+
+| # | Item | How |
+|---|------|-----|
+| 10.1 | **Property-based tests** | Hypothesis-driven offline tests for the URL builders and the finding rule (host matching, encoding round-trips) |
+| 10.2 | **Wider CI** | Windows runner in the matrix; pre-commit hook for ruff |
+| 10.3 | **Throughput metering** | Requests/minute display + rate limiter so `--profile fast` stays honest |
+| 10.4 | **PyPI distribution** | `ord` package on PyPI with a CI check that packaged VERSION == single-file VERSION |
+| 10.5 | **Signed releases without GPG secrets** | Sigstore/artifact attestations via GitHub Actions (replaces the skipped GPG item; no key custody burden) |
+
+## Updated non-goals (additions)
+
+- No sending results anywhere (no webhooks, no upload endpoints).
+- No automatic cookie/token harvesting — HAR cookie mapping (7.3) must be
+  explicitly opted into and stays redacted.
+- No WAF/rate-limit evasion of any kind (6.4 makes the tool *more* polite).
+- Everything else from the original non-goals list stands.
+
+## Suggested release mapping (future)
+
+| Release | Contents | Rough effort |
+|---------|----------|--------------|
+| v2.1 | Phase 6 (6.1–6.5) | ~1–2 days |
+| v2.2 | Phase 7 (7.1–7.3) | ~1 day |
+| v2.3 | Phase 8 (8.1–8.4) | ~1 day |
+| v2.4 | Phase 9 (9.1–9.3) | ~0.5 day |
+| v3.0 | Phase 10 (10.1–10.5) | ~1–2 days |
+
+All future phases remain backward compatible: every v2.0 command keeps
+working with identical default behavior, and every new probe type is off
+unless explicitly requested.
