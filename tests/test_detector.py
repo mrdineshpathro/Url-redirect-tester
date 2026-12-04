@@ -263,4 +263,99 @@ def test_self_test_and_version():
     proc = run_cli("--self-test", expect=0)
     assert "SELF-TEST:" in proc.stdout and "passed" in proc.stdout
     proc = run_cli("--version", expect=0)
-    assert "2.0.0" in proc.stdout
+    assert "2.1.0" in proc.stdout
+
+
+# ----------------------------------------------------------------------
+# Phase 6: nested chains, redirector mapping, learn-safe, backoff, echo
+# ----------------------------------------------------------------------
+
+def test_nested_chain_finding(base, tmp_path):
+    report = tmp_path / "r.json"
+    plain_report = tmp_path / "plain.json"
+    # Without nesting: only the two direct findings, no chain records.
+    run_cli("--url", f"{base}/login", "--params", "next", "--delay", "0",
+            "--json-report", str(plain_report), expect=1)
+    plain = json.loads(plain_report.read_text())
+    assert plain["summary"]["potential_findings"] == 2
+    assert not any(pr.get("chain")
+                   for t in plain["targets"] for pr in t["probes"])
+    # With nesting: wrapped probes create same-host hops that land on the
+    # marker -> POTENTIAL NESTED findings (chain recorded in the report).
+    run_cli("--url", f"{base}/login", "--params", "next",
+            "--nested-depth", "1", "--delay", "0",
+            "--json-report", str(report), expect=1)
+    data = json.loads(report.read_text())
+    chained = [pr for t in data["targets"] for pr in t["probes"]
+               if pr.get("chain")]
+    assert len(chained) == 2  # absolute + srel nested wrappers
+    assert all(pr["finding"] for pr in chained)
+    assert data["summary"]["nested_chains"] == 2
+    for pr in chained:
+        host = pr["chain_final"].split("//")[-1].split("/")[0]
+        assert host == "redirect-check.invalid"
+
+
+def test_nested_depth_bounds_hops(base):
+    # /loop -> /login?next=/home -> /dashboard. With depth 1 the chain must
+    # stop before /dashboard is ever requested.
+    before = len(STATE.snapshot())
+    run_cli("--url", f"{base}/loop", "--params", "next",
+            "--nested-depth", "1", "--delay", "0", expect=0)
+    seen = STATE.snapshot()[before:]
+    assert not any("/dashboard" in r["full"] for r in seen)
+    before = len(STATE.snapshot())
+    run_cli("--url", f"{base}/loop", "--params", "next",
+            "--nested-depth", "2", "--delay", "0", expect=0)
+    seen = STATE.snapshot()[before:]
+    assert any("/dashboard" in r["full"] for r in seen)
+
+
+def test_map_redirectors_report_and_probe(base, tmp_path):
+    proc = run_cli("--url", f"{base}/loop", "--params", "next",
+                   "--map-redirectors", "--delay", "0", expect=0)
+    assert "OBSERVED FIRST-PARTY REDIRECTOR ENDPOINTS" in proc.stdout
+    assert "/login?next" in proc.stdout
+    # Second pass probes the discovered endpoint; the fixture reflects the
+    # marker -> finding recorded on a "discovered redirector" target.
+    report = tmp_path / "d.json"
+    run_cli("--url", f"{base}/loop", "--params", "next",
+            "--map-redirectors", "--map-probe", "--yes", "--delay", "0",
+            "--json-report", str(report), expect=1)
+    data = json.loads(report.read_text())
+    disc_targets = [t for t in data["targets"] if "discovered" in t["url"]]
+    assert disc_targets
+    disc_probes = [pr for t in disc_targets for pr in t["probes"]]
+    assert all(pr.get("discovered") for pr in disc_probes)
+    assert any(pr["finding"] for pr in disc_probes)
+
+
+def test_learn_safe_downgrade(base, tmp_path):
+    state = tmp_path / "s.jsonl"
+    run_cli("--url", f"{base}/loop", "--params", "next", "--learn-safe",
+            "--state-file", str(state), "--delay", "0", expect=0)
+    assert "__safe__" in state.read_text()
+    proc = run_cli("--url", f"{base}/loop", "--params", "next",
+                   "--learn-safe", "--state-file", str(state),
+                   "--delay", "0", expect=0)
+    assert "known-safe" in proc.stdout
+
+
+def test_backoff_and_stop_on_throttle(base):
+    proc = run_cli("--url", f"{base}/throttle", "--params", "next",
+                   "--adaptive-backoff", "--delay", "0", expect=0)
+    assert "backing off" in proc.stdout
+    proc = run_cli("--url", f"{base}/throttle", "--params", "next",
+                   "--stop-on-throttle", "--delay", "0", expect=3)
+    assert "stopping the run" in proc.stdout
+
+
+def test_echo_indicator(base, tmp_path):
+    report = tmp_path / "e.json"
+    proc = run_cli("--url", f"{base}/ok", "--params", "next",
+                   "--body-scan", "--delay", "0",
+                   "--json-report", str(report), expect=0)
+    data = json.loads(report.read_text())
+    assert data["summary"]["echo_indicators"] == 2
+    assert data["summary"]["potential_findings"] == 0
+    assert "REFLECTION ECHO" in proc.stdout
