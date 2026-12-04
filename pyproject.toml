@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "url-redirect-tester"
+version = "2.0.0"
+description = "Low-impact open redirect checker for authorized targets only"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+authors = [{ name = "Dinesh" }]
+keywords = ["security", "open-redirect", "cli", "audit", "authorized-testing", "kali"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+dependencies = ["requests>=2.20"]
+
+[project.urls]
+Homepage = "https://github.com/mrdineshpathro/Url-redirect-tester"
+Issues = "https://github.com/mrdineshpathro/Url-redirect-tester/issues"
+
+[project.scripts]
+ord-detector = "open_redirect_detector:main"
+
+[tool.setuptools]
+py-modules = ["open_redirect_detector"]
+
+[tool.ruff]
+target-version = "py38"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "EXE", "RUF", "C4"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
